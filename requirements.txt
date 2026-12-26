@@ -1,0 +1,17 @@
+pycord
+python-dotenv
+aiohttp
+async-timeout
+aiosqlite
+jishaku
+asyncpg
+qrcode[pil]
+flask
+pillow
+uvicorn[standard]
+fastapi
+tzfpy
+ddgs
+requests
+psutil
+ffmpeg

@@ -1,0 +1,33 @@
+{
+  "1567422448767467622": {
+    "channel": 1567448372829491241,
+    "theme": "xanh",
+    "color": null,
+    "title": "💖 Chào mừng cậu {user} đến với {server.name}!",
+    "message": "### 🌸 Xin chào bạn yêu! Thật vui khi hôm nay đại gia đình chúng mình lại có thêm một thành viên mới. Chào mừng cậu đến với cộng đồng nhỏ này nhé! 💗\n- 🥳 Hiện tại server đã có **{server.count} thành viên** rồi đấy! Hy vọng cậu sẽ sớm làm quen với mọi người, tìm được những người bạn hợp gu và có thật nhiều tiếng cười tại đây.\n-  💬 Đừng ngại bắt chuyện, chia sẻ những điều thú vị hay tham gia vào các cuộc trò chuyện nhé. Mọi người luôn chào đón cậu!\n-  🎮 Hãy khám phá các kênh, tham gia hoạt động và cùng chúng mình tạo nên thật nhiều kỷ niệm đáng nhớ!\n-  📜 Nhớ ghé qua nội quy một chút để hiểu hơn về cộng đồng nha!\n-#  💖 Một lần nữa, chào mừng cậu, bạn yêu! Chúc cậu có những ngày tháng thật vui vẻ tại {server.name}! 🫶",
+    "footer": null,
+    "time": true,
+    "card_title": "chào mừng, cậu",
+    "card_subtitle": "Bé thứ #{server.count} của {server.name}",
+    "info": [
+      [
+        "Account created",
+        "{user.created}"
+      ],
+      [
+        "Joined server",
+        "{user.joined}"
+      ]
+    ],
+    "ring": "theme",
+    "animated": true
+  },
+  "1561414735931375656": {
+    "channel": 1572848872378601552,
+    "theme": "hong",
+    "title": null,
+    "message": null,
+    "footer": null,
+    "time": true
+  }
+}

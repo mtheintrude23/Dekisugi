@@ -1,0 +1,1534 @@
+"""
+cogs/fuel.py - Cog cập nhật giá xăng dầu Việt Nam (Petrolimex & PVOIL).
+
+Yêu cầu:
+    pip install "discord.py>=2.6" aiohttp aiosqlite Pillow
+
+Nạp cog:
+    await bot.load_extension("cogs.fuel")
+
+Lệnh (prefix commands):
+    !fuel                    Hiển thị bảng giá hiện tại
+    !fuel update             Ép cập nhật ngay (Owner/Administrator)
+    !fuel setchannel [#kenh] Thiết lập channel tự động cập nhật (Owner/Administrator)
+    !fuel unsetchannel       Hủy tự động cập nhật (Owner/Administrator)
+    !fuel status             Xem trạng thái (Owner/Administrator)
+    !fuel tinh [tên]         Giá theo tỉnh/thành (34 tỉnh, thành phố); bỏ trống để xem danh sách
+
+Bố cục tin nhắn (Components V2, chỉ hiển thị ảnh, không có chữ):
+    Container 1: ảnh bảng giá (Petrolimex và PVOIL)
+    Container 2: ảnh lịch sử biến động giá (chỉ ở tin nhắn tự động của channel)
+    Lệnh !fuel chỉ hiển thị Container 1.
+
+Database fuel.db:
+    fuel_config    Cấu hình mỗi server (guild_id, channel_id, message_id, enabled, last_updated)
+    fuel_snapshot  Snapshot giá gần nhất của từng nhà cung cấp / mặt hàng / vùng
+    fuel_history   Lịch sử biến động giá
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import io
+import json
+import logging
+import math
+import re
+import time
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import aiohttp
+import aiosqlite
+import discord
+from discord.ext import commands, tasks
+
+log = logging.getLogger(__name__)
+
+# --------------------------------------------------------------------------- #
+# Cấu hình
+# --------------------------------------------------------------------------- #
+
+# API mới (VietFuelAPI). Thử lần lượt từng URL, URL đầu lỗi thì chuyển sang URL dự phòng.
+API_URLS = (
+    "https://xangdau.nthanhtai.xyz/api/fuel-prices",
+    "https://vietfuel-api.tranqui.workers.dev/api/fuel-prices",
+)
+DB_PATH = "fuel.db"
+UPDATE_INTERVAL_MINUTES = 15
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15, connect=8)
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 16; SM-A066B Build/BP4A.251205.006; wv) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/156.0.8078.47 "
+        "Mobile Safari/537.36"
+    ),
+    "sec-ch-ua": '"Not:A-Brand";v="8", "Chromium";v="156", "Android WebView";v="156"',
+    "sec-ch-ua-mobile": "?1",
+    "sec-ch-ua-platform": '"Android"',
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,"
+        "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+    ),
+    "Upgrade-Insecure-Requests": "1",
+}
+HTTP_RETRIES = 2
+HTTP_RETRY_DELAY = 2.0
+CACHE_TTL_SECONDS = 60  # !fuel dùng cache nếu dữ liệu mới hơn khoảng này
+
+PROVIDER_PETROLIMEX = "petrolimex"
+PROVIDER_PVOIL = "pvoil"
+PROVIDERS = (PROVIDER_PETROLIMEX, PROVIDER_PVOIL)
+PROVIDER_TITLES = {PROVIDER_PETROLIMEX: "PETROLIMEX", PROVIDER_PVOIL: "PVOIL"}
+PRICE_FIELDS = ("price", "region1", "region2")
+FIELD_LABELS = {"price": "", "region1": " (Vùng 1)", "region2": " (Vùng 2)"}
+
+# Ảnh bảng giá (vẽ bằng Pillow). Font Inter đặt trong thư mục fuel_assets cạnh file này.
+ASSET_DIR = Path(__file__).resolve().parent / "fuel_assets"
+TABLE_IMAGE_NAME = "fuel_table.png"
+HISTORY_IMAGE_NAME = "fuel_history.png"
+FONT_REGULAR = "/home/container/Inter-Medium.otf"
+FONT_BOLD = "/home/container/Inter-Bold.otf"
+
+NO_DATA = "Không có dữ liệu"
+
+COLOR_PRICE = discord.Colour(0x3498DB)
+COLOR_LOG = discord.Colour(0x95A5A6)
+COLOR_INFO = discord.Colour(0x5865F2)
+
+MAX_LOG_CHANGES_PER_PROVIDER = 6  # số biến động hiển thị tối đa / nhà cung cấp
+HISTORY_QUERY_LIMIT = 20          # số dòng lịch sử nạp vào bộ nhớ / nhà cung cấp
+HISTORY_KEEP_ROWS = 300           # số dòng lịch sử giữ trong database
+
+
+class FuelAPIError(Exception):
+    """Lỗi khi gọi hoặc phân tích dữ liệu API."""
+
+
+# --------------------------------------------------------------------------- #
+# Hàm tiện ích xử lý dữ liệu
+# --------------------------------------------------------------------------- #
+
+def to_int(value: Any) -> Optional[int]:
+    """Chuyển giá trị API sang số nguyên VND. Trả về None nếu null/không hợp lệ."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        cleaned = re.sub(r"[^\d.,]", "", value)
+        if not cleaned:
+            return None
+        if re.fullmatch(r"\d{1,3}([.,]\d{3})+", cleaned):
+            cleaned = re.sub(r"[.,]", "", cleaned)
+        else:
+            cleaned = cleaned.replace(",", ".")
+        try:
+            number = float(cleaned)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return int(round(number))
+
+
+def to_unix(value: Any) -> Optional[int]:
+    """Chuyển chuỗi ISO 8601 sang unix timestamp (giây)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+def fmt_num(number: int) -> str:
+    """23200 -> '23.200'."""
+    return f"{number:,}".replace(",", ".")
+
+
+def unit_suffix(unit: Any) -> str:
+    """Suy ra hậu tố hiển thị từ đơn vị tính của API."""
+    text = str(unit or "").strip().lower()
+    if "kg" in text:
+        return "đ/kg"
+    if "lít" in text or "lit" in text:
+        return "đ/lít"
+    return "đ"
+
+
+def fmt_price(value: Optional[int], suffix: str) -> str:
+    if value is None:
+        return NO_DATA
+    return f"{fmt_num(value)} {suffix}"
+
+
+def fmt_time(ts: Optional[int], style: str = "f") -> str:
+    if ts is None:
+        return NO_DATA
+    return f"<t:{int(ts)}:{style}>"
+
+
+# --------------------------------------------------------------------------- #
+# Danh sách 34 tỉnh, thành phố sau sáp nhập (Nghị quyết 202/2025/QH15)
+# (tên mới, là thành phố trực thuộc TW, tên cũ đã sáp nhập, tên gọi tắt)
+# --------------------------------------------------------------------------- #
+
+PROVINCES: tuple[tuple[str, bool, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("Hà Nội", True, (), ("hn",)),
+    ("TP. Hồ Chí Minh", True, ("Bình Dương", "Bà Rịa - Vũng Tàu"), ("Hồ Chí Minh", "TP HCM", "HCM", "Sài Gòn", "SG")),
+    ("Hải Phòng", True, ("Hải Dương",), ("HP",)),
+    ("Đà Nẵng", True, ("Quảng Nam",), ("ĐN",)),
+    ("Cần Thơ", True, ("Sóc Trăng", "Hậu Giang"), ("CT",)),
+    ("Huế", True, (), ("Thừa Thiên Huế", "TP Huế")),
+    ("Cao Bằng", False, (), ()),
+    ("Lạng Sơn", False, (), ()),
+    ("Lai Châu", False, (), ()),
+    ("Điện Biên", False, (), ()),
+    ("Sơn La", False, (), ()),
+    ("Tuyên Quang", False, ("Hà Giang",), ()),
+    ("Lào Cai", False, ("Yên Bái",), ()),
+    ("Thái Nguyên", False, ("Bắc Kạn",), ()),
+    ("Phú Thọ", False, ("Vĩnh Phúc", "Hòa Bình"), ()),
+    ("Bắc Ninh", False, ("Bắc Giang",), ()),
+    ("Quảng Ninh", False, (), ()),
+    ("Hưng Yên", False, ("Thái Bình",), ()),
+    ("Ninh Bình", False, ("Hà Nam", "Nam Định"), ()),
+    ("Thanh Hóa", False, (), ()),
+    ("Nghệ An", False, (), ()),
+    ("Hà Tĩnh", False, (), ()),
+    ("Quảng Trị", False, ("Quảng Bình",), ()),
+    ("Quảng Ngãi", False, ("Kon Tum",), ()),
+    ("Gia Lai", False, ("Bình Định",), ()),
+    ("Khánh Hòa", False, ("Ninh Thuận",), ()),
+    ("Lâm Đồng", False, ("Đắk Nông", "Bình Thuận"), ()),
+    ("Đắk Lắk", False, ("Phú Yên",), ()),
+    ("Đồng Nai", False, ("Bình Phước",), ()),
+    ("Tây Ninh", False, ("Long An",), ()),
+    ("Vĩnh Long", False, ("Bến Tre", "Trà Vinh"), ()),
+    ("Đồng Tháp", False, ("Tiền Giang",), ()),
+    ("Cà Mau", False, ("Bạc Liêu",), ()),
+    ("An Giang", False, ("Kiên Giang",), ()),
+)
+
+
+def _norm_place(text: str) -> str:
+    """Chuẩn hóa tên địa danh: bỏ dấu, chữ thường, bỏ tiền tố 'tỉnh', 'thành phố', 'TP'."""
+    text = unicodedata.normalize("NFD", str(text).replace("đ", "d").replace("Đ", "D"))
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn").lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text).strip()
+    text = re.sub(r"^(tinh|thanh pho|tp|t p)\s+", "", text)
+    return text
+
+
+def _build_province_index() -> dict[str, tuple[str, Optional[str]]]:
+    """Chỉ mục tên chuẩn hóa -> (tên mới, tên cũ nếu người dùng nhập tên trước sáp nhập)."""
+    index: dict[str, tuple[str, Optional[str]]] = {}
+    for name, _is_city, old_names, aliases in PROVINCES:
+        index[_norm_place(name)] = (name, None)
+        for alias in aliases:
+            index.setdefault(_norm_place(alias), (name, None))
+        for old in old_names:
+            index.setdefault(_norm_place(old), (name, old))
+    return index
+
+
+PROVINCE_INDEX = _build_province_index()
+
+
+def find_province(query: str) -> tuple[Optional[tuple[str, Optional[str]]], list[str]]:
+    """Tìm tỉnh/thành. Trả về (kết quả hoặc None, danh sách gợi ý)."""
+    key = _norm_place(query)
+    if not key:
+        return None, []
+    if key in PROVINCE_INDEX:
+        return PROVINCE_INDEX[key], []
+    suggestions: list[str] = []
+    for close in difflib.get_close_matches(key, list(PROVINCE_INDEX), n=3, cutoff=0.6):
+        name = PROVINCE_INDEX[close][0]
+        if name not in suggestions:
+            suggestions.append(name)
+    return None, suggestions
+
+
+def build_province_list_text() -> str:
+    cities = [n for n, is_city, _o, _a in PROVINCES if is_city]
+    provinces = [n for n, is_city, _o, _a in PROVINCES if not is_city]
+    return (
+        f"## {len(PROVINCES)} tỉnh, thành phố sau sáp nhập\n"
+        f"**Thành phố ({len(cities)}):** {', '.join(cities)}\n"
+        f"**Tỉnh ({len(provinces)}):** {', '.join(provinces)}\n"
+        "-# Dùng `!fuel tinh <tên>`. Nhập tên tỉnh cũ trước sáp nhập (ví dụ Bình Dương) cũng được."
+    )
+
+
+def parse_payload(payload: Any) -> dict:
+    """
+    Phân tích JSON API, chỉ lấy dữ liệu từ nguồn 'petrolimex' và 'pvoil'.
+    Không dùng giá tổng hợp ở cấp mặt hàng, không suy đoán giá null.
+    """
+    if not isinstance(payload, dict):
+        raise FuelAPIError("JSON không đúng cấu trúc (không phải object)")
+    if payload.get("success") is False:
+        raise FuelAPIError(f"API báo lỗi: {payload.get('status')}")
+    items = payload.get("data")
+    if not isinstance(items, list):
+        raise FuelAPIError("JSON thiếu danh sách 'data'")
+
+    meta_raw = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    meta = {
+        "price_date": meta_raw.get("priceDate"),
+        "price_date_display": meta_raw.get("priceDateDisplay"),
+        "scraped_at": meta_raw.get("scrapedAt"),
+    }
+
+    petrolimex: list[dict] = []
+    pvoil: list[dict] = []
+    order: list[str] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        sources = item.get("sources")
+        if not name or not isinstance(sources, list):
+            continue
+        unit = item.get("unit")
+        unit = str(unit) if unit is not None else None
+        count_before = len(petrolimex) + len(pvoil)
+
+        petro_done = False
+        pvoil_done = False
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            src_id = str(src.get("source") or "").strip().lower()
+
+            if src_id == PROVIDER_PETROLIMEX and not petro_done:
+                petro_done = True
+                r1 = to_int(src.get("region1"))
+                r2 = to_int(src.get("region2"))
+                if r1 is not None or r2 is not None:
+                    petrolimex.append(
+                        {"name": name, "unit": unit, "region1": r1, "region2": r2, "price": None}
+                    )
+
+            elif src_id == PROVIDER_PVOIL and not pvoil_done:
+                pvoil_done = True
+                price = to_int(src.get("price"))
+                r1 = to_int(src.get("region1"))
+                r2 = to_int(src.get("region2"))
+                if price is not None:
+                    pvoil.append(
+                        {"name": name, "unit": unit, "region1": None, "region2": None, "price": price}
+                    )
+                elif r1 is not None or r2 is not None:
+                    pvoil.append(
+                        {"name": name, "unit": unit, "region1": r1, "region2": r2, "price": None}
+                    )
+
+        if len(petrolimex) + len(pvoil) > count_before and name not in order:
+            order.append(name)
+
+    if not petrolimex and not pvoil:
+        raise FuelAPIError("API không có dữ liệu từ Petrolimex hoặc PVOIL")
+
+    return {
+        "meta": meta,
+        "petrolimex": petrolimex,
+        "pvoil": pvoil,
+        "order": order,
+        "checked_at": int(time.time()),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Vẽ ảnh bảng giá (Pillow) - chạy trong thread để không chặn event loop
+# --------------------------------------------------------------------------- #
+
+IMG_NAME_W = 310
+IMG_VAL_W = 132
+IMG_HEAD_H = 82
+IMG_ROW_H = 56
+IMG_PAD = 22
+IMG_MIN_WIDTH = IMG_NAME_W + 3 * IMG_VAL_W
+
+HIST_HEAD_H = 44
+HIST_GROUP_H = 44
+HIST_ROW_H = 64
+
+IMG_BG = (11, 15, 22)
+IMG_LINE = (30, 38, 51)
+IMG_TEXT = (233, 237, 243)
+IMG_MUTED = (146, 156, 172)
+IMG_SUBMUTED = (104, 116, 134)
+IMG_PETRO = (36, 182, 247)
+IMG_PETRO_DIM = (54, 98, 124)
+IMG_PETRO_TINT = (13, 33, 48)
+IMG_PVOIL = (255, 92, 98)
+IMG_PVOIL_DIM = (130, 64, 70)
+IMG_PVOIL_TINT = (44, 19, 25)
+IMG_GREEN = (52, 211, 153)
+IMG_GREEN_TINT = (12, 38, 31)
+IMG_GROUP_BG = (18, 25, 36)
+
+VN_TZ = timezone(timedelta(hours=7))
+
+DEFAULT_SUBTITLE = ["So sánh theo nguồn. Đơn vị: đồng/lít (mặt hàng tính theo kg ghi riêng)."]
+FOOTER_LINES = (
+    "Nguồn dữ liệu: Petrolimex và PVOIL.",
+    "Disclaimer: Dữ liệu được thu thập tự động từ trang web công khai và chỉ mang tính tham khảo. "
+    "API này hoạt động hoàn toàn độc lập, không đại diện cho bất kỳ doanh nghiệp hay cơ quan nhà nước nào.",
+)
+
+
+def _load_font(filename: str, size: int, fallbacks: tuple[str, ...]):
+    from PIL import ImageFont
+
+    for candidate in (str(ASSET_DIR / filename), *fallbacks):
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size)
+
+
+def _fonts() -> dict:
+    sys_regular = ("DejaVuSans.ttf", "arial.ttf")
+    sys_bold = ("DejaVuSans-Bold.ttf", "arialbd.ttf")
+    return {
+        "name": _load_font(FONT_REGULAR, 22, sys_regular),
+        "name2": _load_font(FONT_REGULAR, 20, sys_regular),
+        "price": _load_font(FONT_BOLD, 22, sys_bold),
+        "group": _load_font(FONT_BOLD, 15, sys_bold),
+        "sub": _load_font(FONT_BOLD, 13, sys_bold),
+        "title": _load_font(FONT_BOLD, 26, sys_bold),
+        "note": _load_font(FONT_REGULAR, 15, sys_regular),
+        "small": _load_font(FONT_REGULAR, 14, sys_regular),
+    }
+
+
+def _measure():
+    from PIL import Image, ImageDraw
+
+    return ImageDraw.Draw(Image.new("RGB", (1, 1)))
+
+
+def _wrap(draw, text: str, font, max_width: int) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    for word in str(text).split():
+        trial = f"{current} {word}".strip()
+        if not current or draw.textlength(trial, font=font) <= max_width:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _ellipsize(draw, text: str, font, max_width: int) -> str:
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    while text and draw.textlength(text + "…", font=font) > max_width:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def _spaced_width(draw, text: str, font, spacing: float) -> float:
+    return sum(draw.textlength(ch, font=font) + spacing for ch in text) - spacing
+
+
+def _draw_spaced(draw, x: float, y: float, text: str, font, fill, spacing: float) -> None:
+    for ch in text:
+        draw.text((x, y), ch, font=font, fill=fill)
+        x += draw.textlength(ch, font=font) + spacing
+
+
+def _price_label(value: Optional[int], unit: Any) -> str:
+    if value is None:
+        return "–"
+    return f"{fmt_num(value)} {'đ/kg' if 'kg' in str(unit or '').lower() else 'đ'}"
+
+
+def _header_layout(m, fonts: dict, width: int, subtitle_lines: list[str]) -> tuple[list[str], int]:
+    wrapped: list[str] = []
+    for line in subtitle_lines:
+        wrapped.extend(_wrap(m, line, fonts["note"], width - 2 * IMG_PAD))
+    height = 20 + 32 + (8 + 21 * len(wrapped) if wrapped else 0) + 18
+    return wrapped, height
+
+
+def _draw_header(d, fonts: dict, title: str, wrapped: list[str]) -> None:
+    d.text((IMG_PAD, 36), title, font=fonts["title"], fill=IMG_TEXT, anchor="lm")
+    y = 60
+    for line in wrapped:
+        d.text((IMG_PAD, y + 10), line, font=fonts["note"], fill=IMG_MUTED, anchor="lm")
+        y += 21
+
+
+def _footer_layout(m, fonts: dict, width: int) -> tuple[list[str], int]:
+    lines: list[str] = []
+    for text in FOOTER_LINES:
+        lines.extend(_wrap(m, text, fonts["small"], width - 2 * IMG_PAD))
+    return lines, 14 + 19 * len(lines) + 14
+
+
+def _draw_footer(d, fonts: dict, width: int, y: int, lines: list[str]) -> None:
+    d.line([0, y, width, y], fill=IMG_LINE, width=1)
+    cy = y + 14 + 9
+    for line in lines:
+        d.text((IMG_PAD, cy), line, font=fonts["small"], fill=IMG_SUBMUTED, anchor="lm")
+        cy += 19
+
+
+def _finish(img) -> bytes:
+    from PIL import Image, ImageDraw
+
+    width, height = img.size
+    ImageDraw.Draw(img).rounded_rectangle(
+        [0, 0, width - 1, height - 1], radius=18, outline=IMG_LINE, width=2
+    )
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, width - 1, height - 1], radius=18, fill=255)
+    img.putalpha(mask)
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def render_price_table(
+    data: dict,
+    title: str = "BẢNG GIÁ XĂNG DẦU",
+    subtitle_lines: Optional[list[str]] = None,
+    footer: bool = True,
+) -> bytes:
+    """Vẽ bảng so sánh giá theo nguồn (chỉ Petrolimex và PVOIL), trả về bytes PNG."""
+    from PIL import Image, ImageDraw
+
+    petro = {i["name"]: i for i in data.get("petrolimex", [])}
+    pvoil = {i["name"]: i for i in data.get("pvoil", [])}
+    names = [n for n in data.get("order", []) if n in petro or n in pvoil]
+    for n in [*petro, *pvoil]:
+        if n not in names:
+            names.append(n)
+
+    pvoil_regional = any(i.get("price") is None for i in pvoil.values())
+    petro_cols = 2
+    pvoil_cols = 2 if pvoil_regional else 1
+    width = IMG_NAME_W + (petro_cols + pvoil_cols) * IMG_VAL_W
+    x_petro = IMG_NAME_W
+    x_pvoil = IMG_NAME_W + petro_cols * IMG_VAL_W
+
+    fonts = _fonts()
+    m = _measure()
+    wrapped, header_h = _header_layout(
+        m, fonts, width, DEFAULT_SUBTITLE if subtitle_lines is None else subtitle_lines
+    )
+    foot_lines, foot_h = _footer_layout(m, fonts, width) if footer else ([], 0)
+
+    body_top = header_h + IMG_HEAD_H
+    body_bottom = body_top + IMG_ROW_H * max(len(names), 1)
+    height = body_bottom + (foot_h if footer else 6)
+
+    img = Image.new("RGB", (width, height), IMG_BG)
+    d = ImageDraw.Draw(img)
+
+    _draw_header(d, fonts, title, wrapped)
+    d.line([0, header_h, width, header_h], fill=IMG_LINE, width=2)
+
+    d.rectangle([x_petro, body_top, x_pvoil, body_bottom], fill=IMG_PETRO_TINT)
+    d.rectangle([x_pvoil, body_top, width, body_bottom], fill=IMG_PVOIL_TINT)
+    d.line([0, body_top, width, body_top], fill=IMG_LINE, width=2)
+
+    # Header của bảng
+    d.text((IMG_PAD, header_h + IMG_HEAD_H // 2), "SẢN PHẨM", font=fonts["group"], fill=IMG_SUBMUTED, anchor="lm")
+
+    def group_header(x0: int, cols: int, label: str, colour) -> None:
+        span = cols * IMG_VAL_W
+        total = _spaced_width(d, label, fonts["group"], 1.5) + 18
+        start = x0 + (span - total) / 2
+        cy = header_h + 24
+        d.ellipse([start, cy - 5, start + 10, cy + 5], fill=colour)
+        _draw_spaced(d, start + 18, cy - 9, label, fonts["group"], IMG_MUTED, 1.5)
+
+    group_header(x_petro, petro_cols, "PETROLIMEX", IMG_PETRO)
+    group_header(x_pvoil, pvoil_cols, "PVOIL", IMG_PVOIL)
+
+    subs = [(x_petro, "VÙNG 1"), (x_petro + IMG_VAL_W, "VÙNG 2")]
+    if pvoil_regional:
+        subs += [(x_pvoil, "VÙNG 1"), (x_pvoil + IMG_VAL_W, "VÙNG 2")]
+    else:
+        subs += [(x_pvoil, "NIÊM YẾT")]
+    for x0, label in subs:
+        d.text((x0 + IMG_VAL_W / 2, header_h + 58), label, font=fonts["sub"], fill=IMG_SUBMUTED, anchor="mm")
+
+    def price_right(x0: int, cy: int, value: Optional[int], unit: Any, colour, dim) -> None:
+        d.text(
+            (x0 + IMG_VAL_W - 18, cy),
+            _price_label(value, unit),
+            font=fonts["price"],
+            fill=colour if value is not None else dim,
+            anchor="rm",
+        )
+
+    # Các dòng sản phẩm
+    for index, name in enumerate(names):
+        top = body_top + index * IMG_ROW_H
+        cy = top + IMG_ROW_H // 2
+        if index:
+            d.line([0, top, width, top], fill=IMG_LINE, width=1)
+
+        d.text(
+            (IMG_PAD, cy),
+            _ellipsize(d, name, fonts["name"], IMG_NAME_W - IMG_PAD - 12),
+            font=fonts["name"],
+            fill=IMG_TEXT,
+            anchor="lm",
+        )
+
+        p_item = petro.get(name) or {}
+        price_right(x_petro, cy, p_item.get("region1"), p_item.get("unit"), IMG_PETRO, IMG_PETRO_DIM)
+        price_right(x_petro + IMG_VAL_W, cy, p_item.get("region2"), p_item.get("unit"), IMG_PETRO, IMG_PETRO_DIM)
+
+        v_item = pvoil.get(name)
+        if v_item is None:
+            if pvoil_regional:
+                d.text((x_pvoil + IMG_VAL_W, cy), "–", font=fonts["price"], fill=IMG_PVOIL_DIM, anchor="mm")
+            else:
+                price_right(x_pvoil, cy, None, None, IMG_PVOIL, IMG_PVOIL_DIM)
+        elif v_item.get("price") is not None:
+            if pvoil_regional:
+                d.text(
+                    (x_pvoil + IMG_VAL_W, cy),
+                    _price_label(v_item["price"], v_item.get("unit")),
+                    font=fonts["price"],
+                    fill=IMG_PVOIL,
+                    anchor="mm",
+                )
+            else:
+                price_right(x_pvoil, cy, v_item["price"], v_item.get("unit"), IMG_PVOIL, IMG_PVOIL_DIM)
+        else:
+            price_right(x_pvoil, cy, v_item.get("region1"), v_item.get("unit"), IMG_PVOIL, IMG_PVOIL_DIM)
+            price_right(x_pvoil + IMG_VAL_W, cy, v_item.get("region2"), v_item.get("unit"), IMG_PVOIL, IMG_PVOIL_DIM)
+
+    if footer:
+        _draw_footer(d, fonts, width, body_bottom, foot_lines)
+    return _finish(img)
+
+
+def render_history_image(history: list[dict], footer: bool = True) -> bytes:
+    """Vẽ ảnh lịch sử biến động giá (giá cũ, giá mới, chênh lệch) theo từng nhà cung cấp."""
+    from PIL import Image, ImageDraw
+
+    groups: list[tuple[str, list[dict]]] = []
+    for provider in PROVIDERS:
+        rows = [r for r in history if r["provider"] == provider][:MAX_LOG_CHANGES_PER_PROVIDER]
+        if rows:
+            groups.append((provider, rows))
+
+    width = IMG_MIN_WIDTH
+    x_old = IMG_NAME_W
+    x_new = x_old + IMG_VAL_W
+    x_delta = x_new + IMG_VAL_W
+
+    fonts = _fonts()
+    m = _measure()
+    wrapped, header_h = _header_layout(
+        m, fonts, width, ["Các mặt hàng đã đổi giá, mới nhất ở trên."]
+    )
+    foot_lines, foot_h = _footer_layout(m, fonts, width) if footer else ([], 0)
+
+    if groups:
+        body_h = HIST_HEAD_H + sum(HIST_GROUP_H + HIST_ROW_H * len(rows) for _p, rows in groups)
+    else:
+        body_h = 110
+    body_top = header_h
+    body_bottom = body_top + body_h
+    height = body_bottom + (foot_h if footer else 6)
+
+    img = Image.new("RGB", (width, height), IMG_BG)
+    d = ImageDraw.Draw(img)
+    _draw_header(d, fonts, "LỊCH SỬ CẬP NHẬT GIÁ XĂNG DẦU", wrapped)
+    d.line([0, header_h, width, header_h], fill=IMG_LINE, width=2)
+
+    if not groups:
+        d.text(
+            (width / 2, body_top + body_h / 2),
+            "Chưa ghi nhận biến động giá.",
+            font=fonts["name"],
+            fill=IMG_MUTED,
+            anchor="mm",
+        )
+    else:
+        d.rectangle([x_old, body_top + HIST_HEAD_H, x_new, body_bottom], fill=IMG_PVOIL_TINT)
+        d.rectangle([x_new, body_top + HIST_HEAD_H, x_delta, body_bottom], fill=IMG_GREEN_TINT)
+
+        hy = body_top + HIST_HEAD_H // 2
+        d.text((IMG_PAD, hy), "SẢN PHẨM", font=fonts["group"], fill=IMG_SUBMUTED, anchor="lm")
+        for x0, label in ((x_old, "GIÁ CŨ"), (x_new, "GIÁ MỚI"), (x_delta, "CHÊNH LỆCH")):
+            d.text((x0 + IMG_VAL_W / 2, hy), label, font=fonts["sub"], fill=IMG_SUBMUTED, anchor="mm")
+
+        y = body_top + HIST_HEAD_H
+        d.line([0, y, width, y], fill=IMG_LINE, width=2)
+        for provider, rows in groups:
+            colour = IMG_PETRO if provider == PROVIDER_PETROLIMEX else IMG_PVOIL
+            d.rectangle([0, y, width, y + HIST_GROUP_H], fill=IMG_GROUP_BG)
+            cy = y + HIST_GROUP_H // 2
+            d.ellipse([IMG_PAD, cy - 5, IMG_PAD + 10, cy + 5], fill=colour)
+            _draw_spaced(
+                d, IMG_PAD + 18, cy - 9, f"{PROVIDER_TITLES[provider]} | BIẾN ĐỘNG GIÁ",
+                fonts["group"], IMG_TEXT, 1.5,
+            )
+            y += HIST_GROUP_H
+            d.line([0, y, width, y], fill=IMG_LINE, width=1)
+
+            for row in rows:
+                cy = y + HIST_ROW_H // 2
+                unit = row.get("unit")
+                old_price, new_price = row["old_price"], row["new_price"]
+
+                d.text(
+                    (IMG_PAD, y + 24),
+                    _ellipsize(d, str(row["product"]), fonts["name2"], IMG_NAME_W - IMG_PAD - 12),
+                    font=fonts["name2"],
+                    fill=IMG_TEXT,
+                    anchor="lm",
+                )
+                parts: list[str] = []
+                region = FIELD_LABELS.get(row["field"], "").strip(" ()")
+                if region:
+                    parts.append(region)
+                ts = row.get("changed_at")
+                if ts:
+                    parts.append(datetime.fromtimestamp(int(ts), VN_TZ).strftime("%d/%m %H:%M"))
+                if parts:
+                    d.text((IMG_PAD, y + 47), "  ·  ".join(parts), font=fonts["small"], fill=IMG_SUBMUTED, anchor="lm")
+
+                d.text((x_old + IMG_VAL_W - 18, cy), _price_label(old_price, unit), font=fonts["price"], fill=IMG_PVOIL, anchor="rm")
+                d.text((x_new + IMG_VAL_W - 18, cy), _price_label(new_price, unit), font=fonts["price"], fill=IMG_GREEN, anchor="rm")
+                delta = new_price - old_price
+                delta_text = f"+{fmt_num(delta)}" if delta > 0 else f"-{fmt_num(-delta)}"
+                d.text(
+                    (x_delta + IMG_VAL_W - 18, cy),
+                    delta_text,
+                    font=fonts["price"],
+                    fill=IMG_PVOIL if delta > 0 else IMG_GREEN,
+                    anchor="rm",
+                )
+                y += HIST_ROW_H
+                d.line([0, y, width, y], fill=IMG_LINE, width=1)
+
+    if footer:
+        _draw_footer(d, fonts, width, body_bottom, foot_lines)
+    return _finish(img)
+
+
+def render_all_images(data: dict, history: list[dict]) -> dict[str, Optional[bytes]]:
+    """Vẽ toàn bộ ảnh cần dùng. Ảnh nào lỗi thì None (không làm hỏng ảnh còn lại)."""
+    images: dict[str, Optional[bytes]] = {}
+    jobs = {
+        "price": lambda: render_price_table(data, footer=True),
+        "price_plain": lambda: render_price_table(data, footer=False),
+        "history": lambda: render_history_image(history, footer=True),
+    }
+    for key, job in jobs.items():
+        try:
+            images[key] = job()
+        except Exception:
+            log.exception("Không vẽ được ảnh '%s'", key)
+            images[key] = None
+    return images
+
+
+def render_notice_image(text: str, title: str = "THÔNG BÁO", accent=(88, 101, 242)) -> bytes:
+    """Vẽ mọi phản hồi dạng chữ thành một ảnh PNG."""
+    from PIL import Image, ImageDraw
+
+    fonts = _fonts()
+    width = 1000
+    pad = 42
+    m = _measure()
+    body_font = fonts["note"]
+    wrapped = _wrap(m, str(text), body_font, width - 2 * pad)
+    if not wrapped:
+        wrapped = [" "]
+    line_h = 34
+    height = max(190, 150 + len(wrapped) * line_h + 42)
+    img = Image.new("RGB", (width, height), IMG_BG)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, width - 1, height - 1), radius=22, outline=IMG_LINE, width=2)
+    d.rounded_rectangle((0, 0, 12, height), radius=6, fill=accent)
+    d.text((pad, 58), title.upper(), font=fonts["title"], fill=IMG_TEXT, anchor="lm")
+    d.line((pad, 100, width - pad, 100), fill=IMG_LINE, width=2)
+    y = 137
+    for line in wrapped:
+        d.text((pad, y), line, font=body_font, fill=IMG_MUTED, anchor="lm")
+        y += line_h
+    return _finish(img)
+
+
+def build_single_image_view(filename: str, description: str, colour=COLOR_INFO) -> discord.ui.LayoutView:
+    view = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(accent_colour=colour)
+    gallery = discord.ui.MediaGallery()
+    gallery.add_item(media=f"attachment://{filename}", description=description)
+    container.add_item(gallery)
+    view.add_item(container)
+    return view
+
+
+# --------------------------------------------------------------------------- #
+# Dựng giao diện Components V2
+# --------------------------------------------------------------------------- #
+
+def build_board_view(*, price_ready: bool, history_ready: bool) -> discord.ui.LayoutView:
+    """Tin nhắn chỉ gồm ảnh: container giá, và container lịch sử nếu có."""
+    view = discord.ui.LayoutView(timeout=None)
+
+    price_container = discord.ui.Container(accent_colour=COLOR_PRICE)
+    if price_ready:
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(
+            media=f"attachment://{TABLE_IMAGE_NAME}",
+            description="Bảng giá xăng dầu Petrolimex và PVOIL",
+        )
+        price_container.add_item(gallery)
+    view.add_item(price_container)
+
+    if history_ready:
+        log_container = discord.ui.Container(accent_colour=COLOR_LOG)
+        gallery = discord.ui.MediaGallery()
+        gallery.add_item(
+            media=f"attachment://{HISTORY_IMAGE_NAME}",
+            description="Lịch sử cập nhật giá xăng dầu",
+        )
+        log_container.add_item(gallery)
+        view.add_item(log_container)
+    return view
+
+
+NOTICE_IMAGE_NAME = "fuel_notice.png"
+
+
+# --------------------------------------------------------------------------- #
+# Check quyền
+# --------------------------------------------------------------------------- #
+
+def owner_or_admin():
+    async def predicate(ctx: commands.Context) -> bool:
+        if ctx.guild is None:
+            raise commands.NoPrivateMessage()
+        if await ctx.bot.is_owner(ctx.author):
+            return True
+        perms = getattr(ctx.author, "guild_permissions", None)
+        if perms is not None and perms.administrator:
+            return True
+        raise commands.CheckFailure("Chỉ Owner hoặc Administrator được sử dụng lệnh này.")
+
+    return commands.check(predicate)
+
+
+# --------------------------------------------------------------------------- #
+# Cog
+# --------------------------------------------------------------------------- #
+
+class FuelCog(commands.Cog, name="Fuel"):
+    """Bảng giá xăng dầu Petrolimex & PVOIL, tự động cập nhật mỗi 15 phút."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self._session: Optional[aiohttp.ClientSession] = None
+
+        self._refresh_lock = asyncio.Lock()  # tuần tự hóa việc gọi API
+        self._push_lock = asyncio.Lock()     # tuần tự hóa việc gửi/sửa tin nhắn
+
+        # Dữ liệu API lấy được ở lần gọi gần nhất (chỉ trong bộ nhớ, không lưu dữ liệu cũ)
+        self._data: Optional[dict] = None
+        self._history: list[dict] = []
+        self._imgs: dict[str, Optional[bytes]] = {}
+
+        # Trạng thái API
+        self._api_ok: Optional[bool] = None
+        self._last_error: Optional[str] = None
+        self._last_error_at: Optional[int] = None
+        self._last_success_at: Optional[int] = None
+
+    # ------------------------------------------------------------------ #
+    # Vòng đời cog
+    # ------------------------------------------------------------------ #
+
+    async def cog_load(self) -> None:
+        if not hasattr(discord.ui, "LayoutView"):
+            raise RuntimeError(
+                "Cần discord.py >= 2.6 để hỗ trợ Components V2 (discord.ui.LayoutView)."
+            )
+        self._session = aiohttp.ClientSession(
+            timeout=HTTP_TIMEOUT,
+            headers=HTTP_HEADERS,
+        )
+        try:
+            await self._db_init()
+            await self._reload_history()
+        except Exception:
+            await self._close_session()
+            raise
+        self._ensure_loop()
+
+    async def cog_unload(self) -> None:
+        if self.update_loop.is_running():
+            self.update_loop.cancel()
+        await self._close_session()
+
+    async def _close_session(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    def _ensure_loop(self) -> None:
+        """Chỉ khởi động vòng lặp nếu chưa chạy (chống chạy trùng)."""
+        if not self.update_loop.is_running():
+            self.update_loop.start()
+
+    # ------------------------------------------------------------------ #
+    # Database (SQLite / aiosqlite)
+    # ------------------------------------------------------------------ #
+
+    async def _db_init(self) -> None:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fuel_config (
+                    guild_id     INTEGER PRIMARY KEY,
+                    channel_id   INTEGER,
+                    message_id   INTEGER,
+                    enabled      INTEGER NOT NULL DEFAULT 1,
+                    last_updated TEXT
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fuel_snapshot (
+                    provider   TEXT NOT NULL,
+                    product    TEXT NOT NULL,
+                    field      TEXT NOT NULL,
+                    unit       TEXT,
+                    price      INTEGER NOT NULL,
+                    updated_at INTEGER,
+                    PRIMARY KEY (provider, product, field)
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fuel_history (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider   TEXT NOT NULL,
+                    product    TEXT NOT NULL,
+                    field      TEXT NOT NULL,
+                    unit       TEXT,
+                    old_price  INTEGER NOT NULL,
+                    new_price  INTEGER NOT NULL,
+                    price_date TEXT,
+                    changed_at INTEGER NOT NULL
+                )
+                """
+            )
+            await db.commit()
+
+    async def _db_get_config(self, guild_id: int) -> Optional[dict]:
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT guild_id, channel_id, message_id, enabled, last_updated "
+                "FROM fuel_config WHERE guild_id = ?",
+                (guild_id,),
+            ) as cur:
+                row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def _db_list_enabled(self) -> list[dict]:
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT guild_id, channel_id, message_id, enabled, last_updated "
+                "FROM fuel_config WHERE enabled = 1 AND channel_id IS NOT NULL"
+            ) as cur:
+                rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def _db_upsert_config(
+        self, guild_id: int, channel_id: int, message_id: Optional[int], last_updated: Optional[str]
+    ) -> None:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO fuel_config (guild_id, channel_id, message_id, enabled, last_updated)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    channel_id   = excluded.channel_id,
+                    message_id   = excluded.message_id,
+                    enabled      = 1,
+                    last_updated = excluded.last_updated
+                """,
+                (guild_id, channel_id, message_id, last_updated),
+            )
+            await db.commit()
+
+    async def _db_touch(self, guild_id: int, message_id: int) -> None:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE fuel_config SET message_id = ?, last_updated = ? WHERE guild_id = ?",
+                (message_id, discord.utils.utcnow().isoformat(), guild_id),
+            )
+            await db.commit()
+
+    async def _db_disable(self, guild_id: int) -> None:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE fuel_config SET enabled = 0 WHERE guild_id = ?", (guild_id,))
+            await db.commit()
+
+    async def _db_delete_config(self, guild_id: int) -> bool:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("DELETE FROM fuel_config WHERE guild_id = ?", (guild_id,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def _record_changes(self, data: dict) -> int:
+        """
+        So sánh giá mới với snapshot gần nhất (riêng từng nhà cung cấp, mặt hàng, vùng).
+
+        - Chỉ ghi log khi cả giá cũ và giá mới đều hợp lệ và khác nhau.
+        - Giá null / mặt hàng biến mất khỏi API không bị coi là thay đổi và không xóa snapshot.
+        - Lần chạy đầu tiên (chưa có snapshot) chỉ lưu snapshot, không tạo log.
+        """
+        now = int(time.time())
+        meta = data.get("meta", {})
+        price_date = meta.get("price_date_display") or meta.get("price_date")
+
+        changes: list[tuple] = []
+        snap_rows: list[tuple] = []
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT provider, product, field, price FROM fuel_snapshot"
+            ) as cur:
+                old = {(r[0], r[1], r[2]): r[3] for r in await cur.fetchall()}
+
+            for provider in PROVIDERS:
+                for item in data.get(provider, []):
+                    unit = item.get("unit")
+                    for field in PRICE_FIELDS:
+                        new = item.get(field)
+                        if new is None:
+                            continue
+                        prev = old.get((provider, item["name"], field))
+                        if prev is not None and prev != new:
+                            changes.append(
+                                (provider, item["name"], field, unit, prev, new, price_date, now)
+                            )
+                        if prev != new:
+                            snap_rows.append((provider, item["name"], field, unit, new, now))
+
+            if snap_rows:
+                await db.executemany(
+                    "INSERT OR REPLACE INTO fuel_snapshot "
+                    "(provider, product, field, unit, price, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    snap_rows,
+                )
+            if changes:
+                await db.executemany(
+                    "INSERT INTO fuel_history "
+                    "(provider, product, field, unit, old_price, new_price, price_date, changed_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    changes,
+                )
+                await db.execute(
+                    "DELETE FROM fuel_history WHERE id NOT IN "
+                    "(SELECT id FROM fuel_history ORDER BY id DESC LIMIT ?)",
+                    (HISTORY_KEEP_ROWS,),
+                )
+            await db.commit()
+        return len(changes)
+
+    async def _reload_history(self) -> None:
+        rows_all: list[dict] = []
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            for provider in PROVIDERS:
+                async with db.execute(
+                    "SELECT id, provider, product, field, unit, old_price, new_price, changed_at "
+                    "FROM fuel_history WHERE provider = ? ORDER BY id DESC LIMIT ?",
+                    (provider, HISTORY_QUERY_LIMIT),
+                ) as cur:
+                    rows_all.extend(dict(r) for r in await cur.fetchall())
+        rows_all.sort(key=lambda r: r["id"], reverse=True)
+        self._history = rows_all
+
+    # ------------------------------------------------------------------ #
+    # Gọi API
+    # ------------------------------------------------------------------ #
+
+    async def _fetch_payload(self) -> Any:
+        if self._session is None or self._session.closed:
+            raise FuelAPIError("HTTP session chưa sẵn sàng")
+        last_exc: Optional[Exception] = None
+        for url in API_URLS:
+            for attempt in range(1, HTTP_RETRIES + 1):
+                try:
+                    async with self._session.get(url) as resp:
+                        if resp.status != 200:
+                            raise FuelAPIError(f"HTTP {resp.status}")
+                        try:
+                            return await resp.json(content_type=None)
+                        except (ValueError, aiohttp.ContentTypeError) as exc:
+                            raise FuelAPIError("Phản hồi không phải JSON hợp lệ") from exc
+                except asyncio.CancelledError:
+                    raise
+                except asyncio.TimeoutError as exc:
+                    last_exc = FuelAPIError("Hết thời gian chờ khi gọi API")
+                    last_exc.__cause__ = exc
+                except aiohttp.ClientError as exc:
+                    last_exc = FuelAPIError(f"Lỗi kết nối: {type(exc).__name__}")
+                    last_exc.__cause__ = exc
+                except FuelAPIError as exc:
+                    last_exc = exc
+                if attempt < HTTP_RETRIES:
+                    await asyncio.sleep(HTTP_RETRY_DELAY)
+            log.warning("API %s lỗi: %s", url, last_exc)
+        raise last_exc or FuelAPIError("Không rõ lỗi")
+
+    async def get_data(self, force: bool = False) -> Optional[dict]:
+        """
+        Lấy dữ liệu giá mới từ API. Không dùng dữ liệu cũ: nếu API lỗi thì trả về None.
+        Nhà cung cấp nào có dữ liệu thì hiển thị, nhà cung cấp nào không có thì báo không có dữ liệu.
+        """
+        async with self._refresh_lock:
+            now = time.time()
+            if (
+                not force
+                and self._data
+                and now - self._data.get("checked_at", 0) < CACHE_TTL_SECONDS
+            ):
+                return self._data
+
+            try:
+                payload = await self._fetch_payload()
+                data = parse_payload(payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, FuelAPIError) else type(exc).__name__
+                if isinstance(exc, FuelAPIError):
+                    log.warning("Gọi API giá xăng dầu thất bại: %s", message)
+                else:
+                    log.exception("Lỗi không mong đợi khi lấy dữ liệu giá xăng dầu")
+                self._api_ok = False
+                self._last_error = message
+                self._last_error_at = int(time.time())
+                self._data = None
+                self._imgs = {}
+                return None
+
+            try:
+                changed = await self._record_changes(data)
+                if changed:
+                    log.info("Ghi nhận %d biến động giá", changed)
+                await self._reload_history()
+            except Exception:
+                log.exception("Không ghi được snapshot/lịch sử biến động giá vào %s", DB_PATH)
+
+            try:
+                self._imgs = await asyncio.to_thread(render_all_images, data, list(self._history))
+            except Exception:
+                log.exception("Không vẽ được ảnh")
+                self._imgs = {}
+
+            self._data = data
+            self._api_ok = True
+            self._last_error = None
+            self._last_success_at = data["checked_at"]
+            return self._data
+
+    async def _send_notice(self, ctx: commands.Context, message: str, title: str = "THÔNG BÁO") -> None:
+        try:
+            png = await asyncio.to_thread(render_notice_image, message, title)
+            await ctx.send(
+                file=discord.File(io.BytesIO(png), filename=NOTICE_IMAGE_NAME),
+                view=build_single_image_view(NOTICE_IMAGE_NAME, title),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception:
+            log.exception("Không thể tạo/gửi ảnh thông báo")
+
+    def _message_kwargs(
+        self,
+        include_log: bool = True,
+        edit: bool = False,
+        price_png: Optional[bytes] = None,
+    ) -> dict:
+        """Tham số view + file ảnh cho send()/edit(). Mỗi lần gọi tạo discord.File mới."""
+        if price_png is not None:
+            price, history = price_png, None
+        elif include_log:
+            price, history = self._imgs.get("price_plain"), self._imgs.get("history")
+        else:
+            price, history = self._imgs.get("price"), None
+
+        files: list[discord.File] = []
+        if price:
+            files.append(discord.File(io.BytesIO(price), filename=TABLE_IMAGE_NAME))
+        if history:
+            files.append(discord.File(io.BytesIO(history), filename=HISTORY_IMAGE_NAME))
+        return {
+            "view": build_board_view(price_ready=bool(price), history_ready=bool(history)),
+            ("attachments" if edit else "files"): files,
+        }
+
+    # ------------------------------------------------------------------ #
+    # Gửi / chỉnh sửa tin nhắn bảng giá
+    # ------------------------------------------------------------------ #
+
+    async def _resolve_channel(self, guild_id: int, channel_id: int) -> Optional[discord.abc.Messageable]:
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except discord.NotFound:
+                log.warning("Guild %s: channel %s không còn tồn tại, tắt tự động cập nhật", guild_id, channel_id)
+                await self._db_disable(guild_id)
+                return None
+            except discord.Forbidden:
+                log.warning("Guild %s: không có quyền truy cập channel %s", guild_id, channel_id)
+                return None
+            except discord.HTTPException:
+                log.exception("Guild %s: lỗi HTTP khi fetch channel %s", guild_id, channel_id)
+                return None
+        if not isinstance(channel, discord.abc.Messageable):
+            log.warning("Guild %s: channel %s không thể gửi tin nhắn", guild_id, channel_id)
+            return None
+        return channel
+
+    async def _push_board(self, cfg: dict) -> bool:
+        """Edit tin nhắn cũ; chỉ gửi tin nhắn mới nếu chưa có message ID hoặc tin nhắn đã bị xóa."""
+        guild_id = cfg["guild_id"]
+        channel_id = cfg["channel_id"]
+        message_id = cfg.get("message_id")
+
+        async with self._push_lock:
+            channel = await self._resolve_channel(guild_id, channel_id)
+            if channel is None:
+                return False
+
+            message: Optional[discord.Message] = None
+            if message_id:
+                try:
+                    message = await channel.fetch_message(message_id)
+                except discord.NotFound:
+                    log.info("Guild %s: tin nhắn %s đã bị xóa, sẽ tạo tin nhắn mới", guild_id, message_id)
+                except discord.Forbidden:
+                    log.warning("Guild %s: thiếu quyền đọc tin nhắn trong channel %s", guild_id, channel_id)
+                    return False
+                except discord.HTTPException:
+                    log.exception("Guild %s: lỗi HTTP khi fetch tin nhắn %s", guild_id, message_id)
+                    return False
+
+            try:
+                if message is not None:
+                    try:
+                        await message.edit(**self._message_kwargs(edit=True))
+                    except discord.NotFound:
+                        message = await channel.send(**self._message_kwargs())
+                else:
+                    message = await channel.send(**self._message_kwargs())
+            except discord.Forbidden:
+                log.warning("Guild %s: thiếu quyền gửi/sửa tin nhắn trong channel %s", guild_id, channel_id)
+                return False
+            except discord.HTTPException:
+                log.exception("Guild %s: lỗi HTTP khi gửi/sửa bảng giá", guild_id)
+                return False
+
+            await self._db_touch(guild_id, message.id)
+            return True
+
+    async def _run_cycle(self) -> None:
+        data = await self.get_data(force=True)
+        if data is None:
+            log.warning("API lỗi, bỏ qua chu kỳ này và giữ nguyên tin nhắn hiện tại")
+            return
+        for cfg in await self._db_list_enabled():
+            try:
+                await self._push_board(cfg)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Lỗi khi cập nhật bảng giá cho guild %s", cfg.get("guild_id"))
+
+    # ------------------------------------------------------------------ #
+    # Vòng lặp 15 phút
+    # ------------------------------------------------------------------ #
+
+    @tasks.loop(minutes=UPDATE_INTERVAL_MINUTES)
+    async def update_loop(self) -> None:
+        try:
+            await self._run_cycle()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Không để lỗi bất kỳ làm dừng vòng lặp
+            log.exception("Lỗi trong vòng lặp cập nhật giá xăng dầu")
+
+    @update_loop.before_loop
+    async def _before_update_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @update_loop.error
+    async def _update_loop_error(self, error: BaseException) -> None:
+        log.error("Vòng lặp giá xăng dầu gặp lỗi nghiêm trọng", exc_info=error)
+
+    # ------------------------------------------------------------------ #
+    # Lệnh
+    # ------------------------------------------------------------------ #
+
+    @commands.group(name="fuel", invoke_without_command=True)
+    @commands.cooldown(1, 5, commands.BucketType.channel)
+    async def fuel(self, ctx: commands.Context) -> None:
+        """Hiển thị bảng giá xăng dầu hiện tại."""
+        async with ctx.typing():
+            data = await self.get_data()
+        if data is None:
+            await self._send_notice(ctx, "Không thể lấy dữ liệu từ API lúc này. Vui lòng thử lại sau.", "LỖI API")
+            return
+        await ctx.send(**self._message_kwargs(include_log=False))
+
+    @fuel.command(name="tinh", aliases=["tp", "province"])
+    @commands.cooldown(1, 5, commands.BucketType.channel)
+    async def fuel_province(self, ctx: commands.Context, *, name: str = "") -> None:
+        """Giá xăng dầu theo tỉnh/thành (34 tỉnh, thành phố). Bỏ trống để xem danh sách."""
+        if not name.strip():
+            await self._send_notice(ctx, build_province_list_text(), "DANH SÁCH TỈNH THÀNH")
+            return
+
+        found, suggestions = find_province(name)
+        if found is None:
+            text = f"Không tìm thấy tỉnh/thành \"{discord.utils.escape_markdown(name.strip())}\"."
+            if suggestions:
+                text += f" Có phải bạn muốn tìm: {', '.join(suggestions)}?"
+            text += " Dùng `!fuel tinh` để xem danh sách 34 tỉnh, thành phố."
+            await self._send_notice(ctx, text, "KHÔNG TÌM THẤY TỈNH THÀNH")
+            return
+
+        province, old_name = found
+        async with ctx.typing():
+            data = await self.get_data()
+        if data is None:
+            await self._send_notice(ctx, "Không thể lấy dữ liệu từ API lúc này. Vui lòng thử lại sau.", "LỖI API")
+            return
+
+        merged = next(old for n, _c, old, _a in PROVINCES if n == province)
+        lines: list[str] = []
+        if old_name:
+            lines.append(f"{old_name} nay thuộc {province} sau sáp nhập.")
+        elif merged:
+            lines.append(f"Gồm địa bàn cũ của: {', '.join(merged)}.")
+        lines.append(
+            "Petrolimex chia giá theo Vùng 1 và Vùng 2 tùy địa bàn cụ thể, "
+            "nên hiển thị cả hai vùng."
+        )
+        try:
+            png = await asyncio.to_thread(
+                render_price_table, data, f"GIÁ XĂNG DẦU TẠI {province.upper()}", lines, True
+            )
+        except Exception:
+            log.exception("Không vẽ được ảnh bảng giá theo tỉnh")
+            await self._send_notice(ctx, "Không vẽ được ảnh bảng giá. Kiểm tra thư viện Pillow và thư mục fuel_assets.", "LỖI TẠO ẢNH")
+            return
+        await ctx.send(**self._message_kwargs(price_png=png))
+
+    @fuel.command(name="update")
+    @owner_or_admin()
+    @commands.cooldown(1, 30, commands.BucketType.guild)
+    async def fuel_update(self, ctx: commands.Context) -> None:
+        """Ép cập nhật bảng giá ngay lập tức."""
+        async with ctx.typing():
+            data = await self.get_data(force=True)
+            if data is None:
+                await self._send_notice(ctx, "Không thể lấy dữ liệu từ API lúc này. Tin nhắn bảng giá được giữ nguyên.", "CẬP NHẬT THẤT BẠI")
+                return
+
+            cfg = await self._db_get_config(ctx.guild.id)
+            if cfg and cfg["enabled"] and cfg["channel_id"]:
+                ok = await self._push_board(cfg)
+                if ok:
+                    await self._send_notice(ctx, "Đã cập nhật bảng giá.", "THÀNH CÔNG")
+                else:
+                    await self._send_notice(ctx, "Không thể cập nhật tin nhắn bảng giá. Kiểm tra quyền của bot và log.", "CẬP NHẬT THẤT BẠI")
+            else:
+                # Chỉ gửi ảnh bảng giá, không gửi dòng mô tả bằng chữ.
+                await ctx.send(**self._message_kwargs(include_log=False))
+
+    @fuel.command(name="setchannel")
+    @owner_or_admin()
+    async def fuel_setchannel(
+        self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None
+    ) -> None:
+        """Thiết lập channel nhận bảng giá tự động: !fuel setchannel #kenh"""
+        target = channel or ctx.channel
+        if not isinstance(target, discord.TextChannel):
+            await self._send_notice(ctx, "Vui lòng chỉ định một text channel hợp lệ.", "CHANNEL KHÔNG HỢP LỆ")
+            return
+
+        perms = target.permissions_for(ctx.guild.me)
+        labels = (
+            ("view_channel", "Xem kênh"),
+            ("send_messages", "Gửi tin nhắn"),
+            ("read_message_history", "Đọc lịch sử tin nhắn"),
+        )
+        missing = [label for attr, label in labels if not getattr(perms, attr)]
+        if missing:
+            await self._send_notice(ctx, f"Bot thiếu quyền tại #{target.name}: {', '.join(missing)}.", "THIẾU QUYỀN")
+            return
+
+        async with ctx.typing():
+            data = await self.get_data(force=True)
+        if data is None:
+            await self._send_notice(ctx, "Không thể lấy dữ liệu từ API lúc này. Vui lòng thử lại sau.", "LỖI API")
+            return
+
+        async with self._push_lock:
+            try:
+                message = await target.send(**self._message_kwargs())
+            except discord.Forbidden:
+                await self._send_notice(ctx, f"Không có quyền gửi tin nhắn tại #{target.name}.", "THIẾU QUYỀN")
+                return
+            except discord.HTTPException:
+                log.exception("Lỗi khi gửi bảng giá khởi tạo")
+                await self._send_notice(ctx, "Discord từ chối tin nhắn bảng giá. Kiểm tra log để biết chi tiết.", "LỖI DISCORD")
+                return
+            await self._db_upsert_config(
+                ctx.guild.id, target.id, message.id, discord.utils.utcnow().isoformat()
+            )
+
+        self._ensure_loop()
+        await self._send_notice(
+            ctx,
+            f"Đã thiết lập bảng giá tự động tại #{target.name}. Tin nhắn sẽ được chỉnh sửa mỗi {UPDATE_INTERVAL_MINUTES} phút.",
+            "THIẾT LẬP THÀNH CÔNG",
+        )
+
+    @fuel.command(name="unsetchannel")
+    @owner_or_admin()
+    async def fuel_unsetchannel(self, ctx: commands.Context) -> None:
+        """Hủy cấu hình tự động cập nhật (không xóa tin nhắn cũ)."""
+        removed = await self._db_delete_config(ctx.guild.id)
+        if removed:
+            await self._send_notice(ctx, "Đã dừng tự động cập nhật bảng giá. Tin nhắn cũ được giữ nguyên.", "ĐÃ DỪNG CẬP NHẬT")
+        else:
+            await self._send_notice(ctx, "Server này chưa cấu hình channel tự động cập nhật.", "CHƯA CẤU HÌNH")
+
+    @fuel.command(name="status")
+    @owner_or_admin()
+    async def fuel_status(self, ctx: commands.Context) -> None:
+        """Xem trạng thái cấu hình và vòng lặp."""
+        cfg = await self._db_get_config(ctx.guild.id)
+
+        if cfg and cfg["enabled"] and cfg["channel_id"]:
+            channel_text = f"<#{cfg['channel_id']}>"
+            if cfg["message_id"]:
+                url = f"https://discord.com/channels/{ctx.guild.id}/{cfg['channel_id']}/{cfg['message_id']}"
+                message_text = f"`{cfg['message_id']}` ([mở tin nhắn]({url}))"
+            else:
+                message_text = "Chưa có"
+            last_ts = None
+            if cfg.get("last_updated"):
+                try:
+                    dt = datetime.fromisoformat(cfg["last_updated"])
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    last_ts = int(dt.timestamp())
+                except ValueError:
+                    last_ts = None
+            last_text = f"{fmt_time(last_ts, 'f')} ({fmt_time(last_ts, 'R')})" if last_ts else NO_DATA
+        else:
+            channel_text = "Chưa cấu hình"
+            message_text = "Không có"
+            last_text = NO_DATA
+
+        next_it = self.update_loop.next_iteration
+        if self.update_loop.is_running() and next_it is not None:
+            next_ts = int(next_it.timestamp())
+            next_text = f"{fmt_time(next_ts, 'f')} ({fmt_time(next_ts, 'R')})"
+        else:
+            next_text = NO_DATA
+
+        loop_text = "Đang chạy" if self.update_loop.is_running() else "Đã dừng"
+
+        if self._api_ok is None:
+            api_text = "Chưa có lần gọi nào kể từ khi khởi động"
+        elif self._api_ok:
+            api_text = f"Bình thường (thành công lúc {fmt_time(self._last_success_at, 'f')})"
+        else:
+            api_text = f"Lỗi: {self._last_error} (lúc {fmt_time(self._last_error_at, 'f')})"
+
+        text = (
+            "## Trạng thái bảng giá xăng dầu\n"
+            f"**Channel:** {channel_text}\n"
+            f"**Message ID:** {message_text}\n"
+            f"**Lần cập nhật gần nhất:** {last_text}\n"
+            f"**Lần cập nhật tiếp theo:** {next_text}\n"
+            f"**Vòng lặp:** {loop_text}\n"
+            f"**Trạng thái API:** {api_text}"
+        )
+        await self._send_notice(ctx, text, "TRẠNG THÁI BẢNG GIÁ")
+
+    # ------------------------------------------------------------------ #
+    # Xử lý lỗi lệnh
+    # ------------------------------------------------------------------ #
+
+    async def cog_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
+        error = getattr(error, "original", error)
+        none_mentions = discord.AllowedMentions.none()
+
+        if isinstance(error, commands.NoPrivateMessage):
+            text = "Lệnh này chỉ dùng được trong server."
+        elif isinstance(error, commands.CheckFailure):
+            text = "Chỉ Owner hoặc Administrator được sử dụng lệnh này."
+        elif isinstance(error, commands.BadArgument):
+            text = "Không tìm thấy channel hợp lệ. Cú pháp: `!fuel setchannel #kenh`"
+        elif isinstance(error, commands.CommandOnCooldown):
+            text = f"Vui lòng thử lại sau {error.retry_after:.0f} giây."
+        else:
+            log.error("Lỗi không mong đợi ở lệnh fuel", exc_info=error)
+            text = "Đã xảy ra lỗi khi thực hiện lệnh. Vui lòng thử lại sau."
+
+        try:
+            await self._send_notice(ctx, text, "LỖI LỆNH")
+        except discord.HTTPException:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Setup / teardown extension
+# --------------------------------------------------------------------------- #
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(FuelCog(bot))
+
+
+async def teardown(bot: commands.Bot) -> None:
+    # Việc hủy vòng lặp và đóng HTTP session đã được xử lý trong FuelCog.cog_unload
+    log.info("Extension cogs.fuel đã được gỡ")
