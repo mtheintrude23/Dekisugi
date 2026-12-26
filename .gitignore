@@ -1,0 +1,5 @@
+# File chứa bí mật
+.env
+.env.*
+_env
+!.env.example
